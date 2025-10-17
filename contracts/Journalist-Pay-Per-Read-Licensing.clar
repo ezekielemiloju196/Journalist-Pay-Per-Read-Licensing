@@ -186,15 +186,16 @@
     
     (try! (as-contract (stx-transfer? withdrawable-amount tx-sender tx-sender)))
     
-    (map-set source-earnings
-      { source: tx-sender }
-      {
-        total-earned: (get total-earned earnings),
-        withdrawable: u0
-      }
+    (begin
+      (map-set source-earnings
+        { source: tx-sender }
+        {
+          total-earned: (get total-earned earnings),
+          withdrawable: u0
+        }
+      )
+      (ok withdrawable-amount)
     )
-    
-    (ok withdrawable-amount)
   )
 )
 
@@ -220,5 +221,118 @@
     (asserts! (<= new-fee u2000) ERR_INVALID_AMOUNT)
     (var-set platform-fee-percentage new-fee)
     (ok true)
+  )
+)
+
+
+(define-map bundles
+  { bundle-id: uint }
+  {
+    journalist: principal,
+    article-ids: (list 10 uint),
+    price: uint,
+    created-at: uint,
+    active: bool,
+    total-purchases: uint
+  }
+)
+
+(define-map bundle-access
+  { reader: principal, bundle-id: uint }
+  { purchased-at: uint }
+)
+
+(define-data-var next-bundle-id uint u1)
+
+(define-read-only (get-bundle (bundle-id uint))
+  (map-get? bundles { bundle-id: bundle-id })
+)
+
+(define-read-only (has-bundle-access (reader principal) (bundle-id uint))
+  (is-some (map-get? bundle-access { reader: reader, bundle-id: bundle-id }))
+)
+
+(define-public (create-bundle (article-ids (list 10 uint)) (bundle-price uint))
+  (let
+    (
+      (bundle-id (var-get next-bundle-id))
+    )
+    (asserts! (> bundle-price u0) ERR_INVALID_AMOUNT)
+    (asserts! (> (len article-ids) u0) ERR_INVALID_AMOUNT)
+    (asserts! (fold verify-article-ownership article-ids true) ERR_UNAUTHORIZED)
+    
+    (map-set bundles
+      { bundle-id: bundle-id }
+      {
+        journalist: tx-sender,
+        article-ids: article-ids,
+        price: bundle-price,
+        created-at: stacks-block-height,
+        active: true,
+        total-purchases: u0
+      }
+    )
+    (var-set next-bundle-id (+ bundle-id u1))
+    (ok bundle-id)
+  )
+)
+
+(define-public (purchase-bundle (bundle-id uint))
+  (let
+    (
+      (bundle (unwrap! (get-bundle bundle-id) ERR_NOT_FOUND))
+      (price (get price bundle))
+      (journalist (get journalist bundle))
+      (article-ids (get article-ids bundle))
+      (platform-fee (/ (* price (var-get platform-fee-percentage)) u10000))
+      (journalist-share (- price platform-fee))
+    )
+    (asserts! (get active bundle) ERR_NOT_FOUND)
+    (asserts! (not (has-bundle-access tx-sender bundle-id)) ERR_ALREADY_EXISTS)
+    
+    (try! (stx-transfer? price tx-sender (as-contract tx-sender)))
+    
+    (map-set bundle-access
+      { reader: tx-sender, bundle-id: bundle-id }
+      { purchased-at: stacks-block-height }
+    )
+    
+    (try! (fold grant-article-access article-ids (ok true)))
+    
+    (map-set bundles
+      { bundle-id: bundle-id }
+      (merge bundle { total-purchases: (+ (get total-purchases bundle) u1) })
+    )
+    
+    (map-set journalist-earnings
+      { journalist: journalist }
+      (let ((earnings (get-journalist-earnings journalist)))
+        {
+          total-earned: (+ (get total-earned earnings) journalist-share),
+          withdrawable: (+ (get withdrawable earnings) journalist-share)
+        }
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-private (verify-article-ownership (article-id uint) (result bool))
+  (match (get-article article-id)
+    article (and result (is-eq (get journalist article) tx-sender))
+    false
+  )
+)
+
+(define-private (grant-article-access (article-id uint) (result (response bool uint)))
+  (match result
+    success (ok (map-set article-access
+      { reader: tx-sender, article-id: article-id }
+      {
+        purchased-at: stacks-block-height,
+        expires-at: (+ stacks-block-height u144)
+      }
+    ))
+    error result
   )
 )
