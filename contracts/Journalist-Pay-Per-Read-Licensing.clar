@@ -5,6 +5,9 @@
 (define-constant ERR_INSUFFICIENT_FUNDS (err u400))
 (define-constant ERR_INVALID_AMOUNT (err u402))
 
+(define-constant ERR_SELF_REFERRAL (err u403))
+(define-constant REFERRAL_REWARD_BPS  u300)
+
 (define-data-var platform-fee-percentage uint u500)
 
 (define-map articles
@@ -334,5 +337,96 @@
       }
     ))
     error result
+  )
+)
+
+
+(define-map referral-earnings
+  { referrer: principal }
+  { total-earned: uint, withdrawable: uint }
+)
+
+(define-map article-referrals
+  { reader: principal, article-id: uint }
+  { referrer: principal }
+)
+
+(define-read-only (get-referral-earnings (referrer principal))
+  (default-to { total-earned: u0, withdrawable: u0 }
+    (map-get? referral-earnings { referrer: referrer })
+  )
+)
+
+(define-public (purchase-access-with-referral (article-id uint) (referrer principal))
+  (let
+    (
+      (article (unwrap! (get-article article-id) ERR_NOT_FOUND))
+      (price (get price article))
+      (journalist (get journalist article))
+      (source (get source article))
+      (platform-fee (/ (* price (var-get platform-fee-percentage)) u10000))
+      (remaining-after-platform (- price platform-fee))
+      (referral-reward (/ (* remaining-after-platform REFERRAL_REWARD_BPS) u10000))
+      (remaining-after-referral (- remaining-after-platform referral-reward))
+      (journalist-share (if (is-some source) (/ (* remaining-after-referral u7000) u10000) remaining-after-referral))
+      (source-share (if (is-some source) (- remaining-after-referral journalist-share) u0))
+      (access-duration u144)
+    )
+    (asserts! (get active article) ERR_NOT_FOUND)
+    (asserts! (not (has-access tx-sender article-id)) ERR_ALREADY_EXISTS)
+    (asserts! (not (is-eq tx-sender referrer)) ERR_SELF_REFERRAL)
+    
+    (try! (stx-transfer? price tx-sender (as-contract tx-sender)))
+    
+    (map-set article-access
+      { reader: tx-sender, article-id: article-id }
+      { purchased-at: stacks-block-height, expires-at: (+ stacks-block-height access-duration) }
+    )
+    
+    (map-set article-referrals
+      { reader: tx-sender, article-id: article-id }
+      { referrer: referrer }
+    )
+    
+    (map-set articles { article-id: article-id }
+      (merge article { total-reads: (+ (get total-reads article) u1) })
+    )
+    
+    (map-set journalist-earnings { journalist: journalist }
+      (let ((earnings (get-journalist-earnings journalist)))
+        { total-earned: (+ (get total-earned earnings) journalist-share), withdrawable: (+ (get withdrawable earnings) journalist-share) }
+      )
+    )
+    
+    (match source source-principal
+      (map-set source-earnings { source: source-principal }
+        (let ((earnings (get-source-earnings source-principal)))
+          { total-earned: (+ (get total-earned earnings) source-share), withdrawable: (+ (get withdrawable earnings) source-share) }
+        )
+      )
+      true
+    )
+    
+    (map-set referral-earnings { referrer: referrer }
+      (let ((earnings (get-referral-earnings referrer)))
+        { total-earned: (+ (get total-earned earnings) referral-reward), withdrawable: (+ (get withdrawable earnings) referral-reward) }
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (withdraw-referral-earnings)
+  (let
+    (
+      (earnings (get-referral-earnings tx-sender))
+      (withdrawable-amount (get withdrawable earnings))
+    )
+    (asserts! (> withdrawable-amount u0) ERR_INSUFFICIENT_FUNDS)
+    (try! (as-contract (stx-transfer? withdrawable-amount tx-sender tx-sender)))
+    (map-set referral-earnings { referrer: tx-sender }
+      { total-earned: (get total-earned earnings), withdrawable: u0 }
+    )
+    (ok withdrawable-amount)
   )
 )
